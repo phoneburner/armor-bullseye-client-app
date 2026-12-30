@@ -2,7 +2,19 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Callable
 import random
+import re
 import socket
+
+
+# Strict E.164 pattern (optional leading '+', 2-15 ASCII digits, no leading 0).
+# Rejects dialstring/command metacharacters (@, /, &, ;, newlines, etc.) before
+# numbers are interpolated into provider dialstrings or API calls.
+E164_RE = re.compile(r"^\+?[1-9]\d{1,14}$", re.ASCII)
+
+
+def is_valid_e164(number: object) -> bool:
+    """Return True iff *number* is a string matching strict E.164 syntax."""
+    return isinstance(number, str) and bool(E164_RE.fullmatch(number))
 
 
 # Post-answer hold window (seconds). We keep each answered call up for a

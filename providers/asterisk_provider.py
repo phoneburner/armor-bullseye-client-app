@@ -58,18 +58,26 @@ Environment variables (see .env.example):
     ASTERISK_DIAL_TIMEOUT      Dial timeout in seconds (default: 30)
 """
 
+import base64
+import ipaddress
 import os
 import json
 import time
 import logging
-from urllib.parse import urlparse, urlunparse, quote
+from urllib.parse import urlparse, urlunparse
 
 import requests
 from requests.auth import HTTPBasicAuth
 from websockets.sync.client import connect as ws_connect
 from websockets.exceptions import WebSocketException
 
-from providers.base import TelephonyProvider, CallResult, CallEventCallback, classify_generic
+from providers.base import (
+    TelephonyProvider,
+    CallResult,
+    CallEventCallback,
+    classify_generic,
+    is_valid_e164,
+)
 
 log = logging.getLogger(__name__)
 
@@ -84,8 +92,32 @@ _CAUSE_NORMAL = {16}                    # NORMAL_CLEARING
 def _derive_ws_url(http_url: str) -> str:
     """Convert http://host:port/ari → ws://host:port/ari/events (preserves https→wss)."""
     p = urlparse(http_url.rstrip("/"))
-    scheme = "wss" if p.scheme == "https" else "ws"
+    scheme = "wss" if p.scheme.lower() == "https" else "ws"
     return urlunparse((scheme, p.netloc, p.path + "/events", "", "", ""))
+
+
+def _basic_auth_header(username: str, password: str) -> str:
+    """Encode HTTP Basic auth header value for the ARI WebSocket handshake."""
+    token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+    return f"Basic {token}"
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """Return True if *host* refers to localhost or a loopback IP address."""
+    if not host:
+        return False
+    normalized = host.rstrip(".").lower()
+    if normalized == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return False
 
 
 class AsteriskProvider(TelephonyProvider):
@@ -98,7 +130,19 @@ class AsteriskProvider(TelephonyProvider):
         self.extension = os.environ.get("ASTERISK_EXTENSION", "s")
         self.dial_timeout = int(os.environ.get("ASTERISK_DIAL_TIMEOUT", "30"))
         self.auth = HTTPBasicAuth(self.username, self.password)
+        self._ws_auth_header = _basic_auth_header(self.username, self.password)
         self.ws_url_base = _derive_ws_url(self.ari_url)
+
+        parsed_url = urlparse(self.ari_url)
+        if parsed_url.scheme.lower() == "http" and not _is_loopback_host(
+            parsed_url.hostname
+        ):
+            log.warning(
+                "ASTERISK_ARI_URL uses cleartext HTTP for non-loopback host %r; "
+                "ARI Basic auth credentials will be transmitted unencrypted. "
+                "Use https:// in production or keep ARI traffic on a private network.",
+                parsed_url.hostname,
+            )
 
     def preflight(self) -> None:
         # ARI /asterisk/info is authenticated + cheap. Confirms reachability,
@@ -112,21 +156,44 @@ class AsteriskProvider(TelephonyProvider):
         to_number: str,
         on_event: CallEventCallback | None = None,
     ) -> CallResult:
+        # Reject anything outside strict E.164 *before* interpolating into
+        # endpoint_template or passing callerId to ARI — dialstrings interpret
+        # '@', '/', '&', ';' as trunk/channel/parallel-dial syntax.
+        if not is_valid_e164(to_number):
+            log.error("Asterisk: refusing non-E.164 to_number=%r", to_number)
+            return CallResult(
+                status="failed",
+                error_message="Destination number is not valid E.164",
+                error_category="invalid_to_number",
+            )
+        if not is_valid_e164(from_number):
+            log.error("Asterisk: refusing non-E.164 from_number=%r", from_number)
+            return CallResult(
+                status="failed",
+                error_message="From-number is not valid E.164",
+                error_category="invalid_from_number",
+            )
+
         endpoint = self.endpoint_template.format(to_number=to_number)
         channel_id = None
         ws = None
         try:
             # Open the WebSocket BEFORE originating so we don't miss the
             # early ChannelStateChange events (Ringing → Up can happen
-            # very fast on local dialplan paths).
-            api_key = quote(f"{self.username}:{self.password}", safe="")
+            # very fast on local dialplan paths). Authenticate via the
+            # Authorization header rather than ?api_key= so credentials do
+            # not appear in URLs, proxy logs, or tracebacks.
             ws_url = (
                 f"{self.ws_url_base}"
-                f"?api_key={api_key}"
-                f"&app=bullseye-monitor"
+                f"?app=bullseye-monitor"
                 f"&subscribeAll=true"
             )
-            ws = ws_connect(ws_url, open_timeout=10, close_timeout=5)
+            ws = ws_connect(
+                ws_url,
+                additional_headers={"Authorization": self._ws_auth_header},
+                open_timeout=10,
+                close_timeout=5,
+            )
 
             # Originate the channel
             resp = requests.post(
