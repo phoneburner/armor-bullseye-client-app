@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from providers.base import TelephonyProvider
+from providers.base import TelephonyProvider, is_valid_e164
 from providers.bandwidth_provider import BandwidthProvider
 from providers.telnyx_provider import TelnyxProvider
 from providers.twilio_provider import TwilioProvider
@@ -183,12 +183,39 @@ async def handle_test(provider: TelephonyProvider, ws: websockets.ClientConnecti
     twice.
     """
     test_id = test_msg["id"]
-    from_number = test_msg["from_number"]
-    to_number = test_msg["to_number"]
+    from_number = test_msg.get("from_number")
+    to_number = test_msg.get("to_number")
 
     if test_id in _inflight_tests:
         log.warning("Test %s already in flight; ignoring duplicate delivery", test_id)
         return
+
+    if not is_valid_e164(to_number):
+        log.error("Test %s: refusing non-E.164 to_number=%r", test_id, to_number)
+        await ws.send(json.dumps({
+            "type": "result",
+            "test_id": test_id,
+            "call_status": "failed",
+            "call_duration": None,
+            "provider_call_id": None,
+            "error_message": "Destination number is not valid E.164",
+            "error_category": "invalid_to_number",
+        }))
+        return
+
+    if not is_valid_e164(from_number):
+        log.error("Test %s: refusing non-E.164 from_number=%r", test_id, from_number)
+        await ws.send(json.dumps({
+            "type": "result",
+            "test_id": test_id,
+            "call_status": "failed",
+            "call_duration": None,
+            "provider_call_id": None,
+            "error_message": "From-number is not valid E.164",
+            "error_category": "invalid_from_number",
+        }))
+        return
+
     _inflight_tests.add(test_id)
 
     try:
